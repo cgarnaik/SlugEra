@@ -12,8 +12,8 @@ HERE = Path(__file__).parent
 OUT = HERE.parents[1] / "sprites"
 # name: centre x, centre y, radius of the solid disc
 DISCS = {"knob": (373, 234, 27), "fire": (104, 527, 49), "fire-on": (223, 527, 47), "aim": (360, 534, 44), "sup": (530, 537, 38), "sup-on": (623, 537, 38),
-         "fly": (1150, 537, 39), "fly-on": (1248, 537, 39), "gear": (815, 684, 27)}
-GLOWS = {"fire-on", "sup-on", "fly-on"}
+         "gear": (815, 684, 27)}
+GLOWS = {"fire-on", "sup-on"}
 sheet = Image.open(HERE / "sheet.png").convert("RGB")
 for name, (x, y, r) in DISCS.items():
     half = round(r * 1.3)

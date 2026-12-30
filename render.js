@@ -1,7 +1,7 @@
 // Draws a match state: painted slugs, beasts and scenery from sprites/, everything else built from code.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { BOXES, HEROES, KINDS, MAX_ARMOR, loaded, aimOf } from './sim.js';
+import { BOXES, HEROES, KINDS, MAX_ARMOR, MODS, DODGE_WAIT, loaded, aimOf } from './sim.js';
 
 export const TEAM = [0xff7a59, 0x2fa7a0, 0xf2b632, 0x8a6fd1, 0xe85d8a, 0x5a8fe0, 0x8fae3c, 0xf5efe0];
 const UP = new THREE.Vector3(0, 1, 0);
@@ -87,6 +87,10 @@ const SKINS = HEROES.map((_, h) => {
   const map = new THREE.TextureLoader().load(heroSheet(h)); map.colorSpace = THREE.SRGBColorSpace;
   return new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: 0.08, side: THREE.DoubleSide, fog: false });
 });
+const BUBBLE = new THREE.MeshBasicMaterial({ map: (t => { t.colorSpace = THREE.SRGBColorSpace; return t; })(new THREE.TextureLoader().load('sprites/bubble.webp')), transparent: true, depthWrite: false, fog: false });
+// the fitted mod hangs on the gun
+const MOD_GEO = new THREE.PlaneGeometry(0.62, 0.62), MOD_GLOW = [0, 0xffa23d, 0x5fe0ff, 0x58f0a0, 0xc070ff];
+const MOD_SKINS = MODS.slice(1).map((_, i) => { const map = new THREE.TextureLoader().load(`sprites/mod${i + 1}.webp`, t => { const w = t.image.width, h = t.image.height; if (w > h) { t.repeat.y = w / h; t.offset.y = (1 - w / h) / 2; } else { t.repeat.x = h / w; t.offset.x = (1 - h / w) / 2; } }); map.colorSpace = THREE.SRGBColorSpace; return new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: 0.08, side: THREE.DoubleSide, fog: false }); });
 function makePlayer({ color, hero }) {
   const root = new THREE.Group(), body = new THREE.Group(), c = toon(TEAM[color]);
   root.add(body);
@@ -102,7 +106,10 @@ function makePlayer({ color, hero }) {
   const shell = (geo, color, opacity) => { const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false })); m.position.y = 0.95; m.visible = false; root.add(m); return m; };
   const guard = shell(new THREE.IcosahedronGeometry(1.3, 2), 0xffd35a, 0.22);
   const trap = hitMesh(ICE, 3, 1), blaze = hitMesh(FIRE, 0, 2.9); trap.position.z = 0.25; blaze.position.set(0, -0.2, 0.2); blaze.material.opacity = 0.8; root.add(trap, blaze);
-  return { trap, blaze, guard, root, body, pose, ax, gun, flames, arm, held: null, heldK: -1, walk: 0, hp: 0, hurt: 0, caught: '', stuck: 0 };
+  const mod = new THREE.Mesh(MOD_GEO, MOD_SKINS[0]); mod.visible = false; mod.position.set(0.95, -0.12, 0.04); gun.add(mod);
+  const roll = new THREE.Mesh(ROLL_GEO[0], ROLLS[hero]); roll.castShadow = true; roll.visible = false; roll.position.z = 0.05; root.add(roll);
+  const bubble = new THREE.Mesh(MOD_GEO, BUBBLE); bubble.position.set(0, 0.95, 0.5); bubble.visible = false; root.add(bubble);
+  return { roll, bubble, mod, trap, blaze, guard, root, body, pose, ax, gun, flames, arm, held: null, heldK: -1, walk: 0, hp: 0, hurt: 0, caught: '', stuck: 0 };
 }
 
 // ---------- painted hit effects: art/effects/cut.py makes the sheet, 5 frames in each of 8 rows ----------
@@ -123,6 +130,15 @@ const BURSTS = { 0: [FIRE, [0, 1, 4], 5.5, 0.55], 1: [SHOCK, [0, 1], 4, 0.3], 2:
 const CAUGHT = { shock: [SHOCK, [1, 2, 3, 2], 12, 3.3, 0.95], spin: [WIND, [0, 1, 2, 3], 12, 3.5, -0.2] };
 // ice and web close in two steps: [frame, height] for the first second, then for the rest. 
 const WRAP = { ice: [ICE, [2, -0.3], [3, -0.3]], web: [WEB, [1, 0.95], [3, 0.95]] };
+// Dodging: painted frames from art/dodge/cut.py, 4 of a ground slide and then 5 of a twist in the air. [frame, seconds since the start it lasts until]
+const ROLLS = HEROES.map(name => { const map = new THREE.TextureLoader().load(`sprites/dodge-${name.toLowerCase()}.webp`); map.colorSpace = THREE.SRGBColorSpace; return new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: 0.04, side: THREE.DoubleSide, depthWrite: false, fog: false }); });
+const ROLL_GEO = Array.from({ length: 9 }, (_, i) => { const g = new THREE.PlaneGeometry(3.41, 2.6).translate(0, i < 4 ? 1.12 : 1, 0), uv = g.attributes.uv; for (let n = 0; n < 4; n++) uv.setX(n, (i + uv.getX(n)) / 9); return g; });
+const SLIDE = [[0, 0.07], [1, 0.14], [2, 0.22], [3, 0.42]], TWIST = [[4, 0.05], [5, 0.11], [6, 0.18], [7, 0.27], [8, 0.38]];
+const rollFrame = p => { // undefined when the dodge has played out, or the player fires, is caught or takes off
+  const age = DODGE_WAIT - p.dodge, slide = Math.abs(p.roll) === 2;
+  if (p.dodge <= 0 || p.hold > 0 || (p.cd > 0.4 && age > 0.05) || (slide && age > 0.24 && (!p.ground || Math.abs(p.vx) > 9.5))) return undefined;
+  return (slide ? SLIDE : TWIST).find(([, until]) => age < until)?.[0];
+};
 // A burnt player: chars, then crumbles from the head down with a glowing edge. `char` and `gone` run from 0 to 1.
 function ashSkin(hero) {
   const m = SKINS[hero].clone(), u = m.userData.u = { char: { value: 0 }, gone: { value: 0 } };
@@ -178,34 +194,52 @@ function meadow() {
   return m;
 }
 
-// Ledges: painted fronts and tops, joined into two meshes. name: [front height, front width, top width] in metres
-const FLOORS = { crystal: [1.5, 5.8, 5], lava: [1.5, 5.2, 7], ice: [1.5, 5.6, 8], metal: [2, 2.4, 14], temple: [2.2, 2.6, 14], grass: [2, 2.5, 14] };
+// Ledges: rounded, rocky blocks with painted fronts and tops, laid from Wang tiles by art/levels/floors.py and joined into two meshes. A front covers 40 x 5 metres, a top 40 x 6.5.
+// Blocks that stand on the ground sit back from its front face: two faces in one plane would flicker.
+const FRONT = 2, stands = ([, top, , h]) => top > 0 && top - h <= 0, frontOf = b => stands(b) ? FRONT - 0.85 : FRONT;
+const EDGE = { metal: 0.12, temple: 0.24 }; // how round the rims are; the other floors are rock
+const lump = (x, y, z) => Math.sin(x * 2.1 + z * 1.3 + Math.sin(y * 1.9) * 2) * 0.55 + Math.sin(x * 4.7 + y * 3.1 + z * 3.7) * 0.45;
+const stops = (lo, hi, r, step) => { const n = Math.max(1, Math.ceil((hi - lo - 2 * r) / step)); return [lo, lo + r * 0.6, ...Array.from({ length: n + 1 }, (_, i) => lo + r + (hi - lo - 2 * r) * i / n), hi - r * 0.6, hi]; };
 function ledges(scene, name, tint = 0xffffff) {
-  const [fh, fw, tw] = FLOORS[name], rough = name !== 'metal' && name !== 'temple', fronts = [], tops = [];
-  for (const [x, top, w, h] of BOXES) {
-    const g = new THREE.BoxGeometry(w, h, 6.5, Math.ceil(w), Math.ceil(h * 2), 2).translate(x, top - h / 2 - 0.02, -1.25), p = g.attributes.position, n = g.attributes.normal, uv = g.attributes.uv, col = [];
+  const rough = !EDGE[name], r = EDGE[name] ?? 0.45, fronts = [], tops = [], feet = BOXES.filter(stands);
+  for (const box of BOXES) {
+    // the rim starts r / 2 outside the box, so the flat part still reaches almost to where a player steps off
+    const [x, top, w0, h] = box, w = w0 + r, front = frontOf(box) + r / 2, floats = top - h > 0;
+    const at = [stops(x - w / 2, x + w / 2, r, rough ? 0.5 : 1), stops(top - h, top, r, 0.5), stops(-4.5, front, r, rough ? 0.5 : 1)], n = at.map(a => a.length - 1);
+    const g = new THREE.BoxGeometry(1, 1, 1, ...n), p = g.attributes.position, face = g.attributes.normal, uv = g.attributes.uv, col = [], v = V(), core = V(), sums = new Map();
     for (let i = 0; i < p.count; i++) {
-      const y = p.getY(i), under = n.getY(i) < -0.5, dark = under ? 0.7 : 1 - Math.min(0.65, Math.max(0, (top - y - 1) / 3.5));
-      uv.setXY(i, (Math.abs(n.getX(i)) > 0.5 ? p.getZ(i) : p.getX(i)) / fw, 1 - (under ? p.getZ(i) : top - y) / fh); col.push(dark, dark, dark);
-      if (rough && top - y > h - 0.1) p.setY(i, y - hash(Math.round(p.getX(i) * 9)) * 0.5); // ragged underside
+      const [px, y, z] = [p.getX(i), p.getY(i), p.getZ(i)].map((c, k) => at[k][Math.round((c + 0.5) * n[k])]), under = face.getY(i) < -0.5;
+      const foot = stands(box) ? Math.max(0, 0.5 - y) * 0.8 : 0, near = top === 0 && face.getY(i) > 0.5 ? Math.min(...feet.map(b => Math.hypot(Math.max(0, Math.abs(px - b[0]) - b[2] / 2), Math.max(0, z - frontOf(b))))) : 9; // metres to the nearest block standing on the ground
+      const dark = under ? 0.7 : 1 - Math.min(0.65, Math.max(0, (top - y - 1) / 3.5) + foot) - 0.35 * Math.max(0, 1 - near / 1.6); // the shade is part of the ground: a layer of its own could flicker
+      col.push(dark, dark, dark);
+      if (face.getY(i) > 0.5) uv.setXY(i, px / 40, 1 - (z + 4.5) / 6.5);
+      else uv.setXY(i, (Math.abs(face.getX(i)) > 0.5 ? x + z : px) / 40, 1 - (under ? 2.5 + z * 0.3 : top - y) / 5);
+      core.set(Math.min(x + w / 2 - r, Math.max(x - w / 2 + r, px)), Math.min(top - r, floats ? Math.max(top - h + r, y) : y), Math.min(front - r, z)); // the back and a foot on the ground stay square
+      v.set(px, y, z).sub(core);
+      if (v.lengthSq() > 0) { v.normalize(); core.addScaledVector(v, r + (rough ? lump(px, y, z) * 0.17 * (1 - Math.max(0, v.y)) : 0)); }
+      if (rough && floats && y === at[1][0]) core.y -= 0.25 + lump(px, 0, z) * 0.25; // ragged underside
+      p.setXYZ(i, ...core);
     }
-    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); fronts.push(g);
-    const t = new THREE.PlaneGeometry(w, 6.5).rotateX(-Math.PI / 2).translate(x, top, -1.25), q = t.attributes.position;
-    for (let i = 0; i < 4; i++) t.attributes.uv.setXY(i, q.getX(i) / tw, (q.getZ(i) + 4.5) / 6.5);
-    tops.push(t);
+    g.computeVertexNormals(); // then share them across the box's six faces, so light rolls over the rims
+    const key = i => [p.getX(i), p.getY(i), p.getZ(i)].map(c => c.toFixed(3)).join();
+    for (let i = 0; i < p.count; i++) { const k = key(i); if (!sums.has(k)) sums.set(k, V()); sums.get(k).add(v.fromBufferAttribute(g.attributes.normal, i)); }
+    for (let i = 0; i < p.count; i++) g.attributes.normal.setXYZ(i, ...v.copy(sums.get(key(i))).normalize());
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    const { start, count } = g.groups[2], all = [...g.index.array], t = g.clone(); g.clearGroups(); t.clearGroups();
+    t.setIndex(all.splice(start, count)); g.setIndex(all); tops.push(t); fronts.push(g);
   }
   for (const [geos, part] of [[fronts, 'front'], [tops, 'top']]) {
-    const map = load(`floor-${name}-${part}`); map.wrapS = map.wrapT = THREE.MirroredRepeatWrapping; map.anisotropy = 8; // mirrored, so the edges always meet
-    const m = new THREE.Mesh(mergeGeometries(geos), toon(tint, { map, vertexColors: part === 'front' })); m.castShadow = part === 'front'; m.receiveShadow = true; scene.add(m);
+    const map = load(`floor-${name}-${part}`); map.wrapS = THREE.RepeatWrapping; map.anisotropy = 8;
+    const m = new THREE.Mesh(mergeGeometries(geos), toon(tint, { map, vertexColors: true })); m.receiveShadow = true; scene.add(m);
   }
 }
 
 const heroes = { value: Array.from({ length: 8 }, () => V(0, -99, 0)) };
 function grass({ haze, blades, meadow }, low) {
   const spots = [];
-  for (const [x, top, w] of BOXES) for (let i = 0; i < w * (low ? 30 : 85); i++) {
+  for (const box of BOXES) for (let i = 0, [x, top, w] = box; i < w * (low ? 30 : 85); i++) {
     const front = Math.random() < 0.22, bx = x + (Math.random() - 0.5) * w;
-    spots.push([bx, top, front ? 1 + Math.random() * 0.95 : -0.5 - Math.random() * 3.9, front ? 0.28 : 0.42 + Math.random() * 0.38]);
+    spots.push([bx, top, front ? frontOf(box) - Math.random() * 0.95 : -0.5 - Math.random() * 3.9, front ? 0.28 : 0.42 + Math.random() * 0.38]);
   }
   if (meadow) for (let i = 0; i < (low ? 3500 : 15000); i++) { const z = -4.5 - Math.pow(Math.random(), 1.6) * 42, x = (Math.random() - 0.5) * (90 - z * 1.6); spots.push([x, hill(x, z) - 0.05, z, 0.6 + Math.random() * 0.6]); }
   const geo = new THREE.BufferGeometry();
@@ -248,7 +282,7 @@ const LOOKS = [ // same order as MAPS in sim.js
 ];
 
 function props(scene, look) {
-  const petal = [toon(0xfff1d0), toon(0xe85d8a), toon(0x8a6fd1)], trees = [], kinds = look.trees.map(name => { const m = painted('tree-', name, 5); m.material.color.set(0xfff0dc); m.material.fog = true; return m; });
+  const petal = [toon(0xfff1d0), toon(0xe85d8a), toon(0x8a6fd1)], trees = [], kinds = look.trees.map(name => { const m = painted('tree-', name, 5); m.castShadow = false; m.material.color.set(0xfff0dc); m.material.fog = true; return m; });
   const tree = (x, y, z, s, kind) => {
     const t = kinds[kind % kinds.length].clone(); t.position.set(x, y, z); t.scale.set(hash(x, z) < 0.5 ? -s : s, s, 1); scene.add(t); trees.push(t);
   };
@@ -391,6 +425,7 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
     reset() { for (const pool of Object.values(pools)) { for (const v of pool.values()) scene.remove(v.root ?? v); pool.clear(); } },
     event(e, near) {
       if (e.e === 'fire') spray(14, e.x, e.y, KINDS[e.k].color, 5, 0.3, 0.2);
+      if (e.e === 'dodge') for (let i = 0; i < 14; i++) fx.add(e.x, e.y + (Math.random() - 0.5) * 1.6, -0.2, (e.left ? 1 : -1) * (2 + Math.random() * 6), 0, 0, i % 3 ? 0x7ff0ff : 0xffffff, 0.45, 0.4, 0, 2);
       if (e.e === 'catch') spray(12, e.x, e.y + 0.6, 0xfffaf0, 4, 0.22, 0.7, -2);
       if (e.e === 'free' && e.held === 'ice') { // the cube bursts: big pieces, falling shards and frost
         clip([ICE, [4], 3.2, 0.55, 0.5], e.x, e.y); spray(34, e.x, e.y, 0xbfeaff, 11, 0.55, 0.9, 20, 3); spray(16, e.x, e.y, 0xffffff, 7, 0.4, 0.8, 16, 3); spray(14, e.x, e.y, 0xe6f8ff, 3, 1, 0.6); shake += near * 0.3;
@@ -418,6 +453,7 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
       if (e.e === 'punch') { clip([PUNCH, [0, 1, 2, 3, 4], 3, 0.35], e.x, e.y); spray(12, e.x, e.y, 0xfff3c0, 11, 0.32, 0.25); shake += near * 0.25; }
       if (e.e === 'slash') { clip([SLASH, [0, 1, 2, 3, 4], 3.8, 0.4], e.x, e.y); spray(18, e.x, e.y, 0xf2fbff, 13, 0.3, 0.25); shake += near * 0.2; }
       if (e.e === 'bounce') spray(10, e.x, e.y, KINDS[e.k].color, 7, 0.35, 0.3);
+      if (e.e === 'pop') { spray(30, e.x, e.y, 0xbfeaff, 9, 0.4, 0.5, 9); spray(14, e.x, e.y, 0xffffff, 5, 0.3, 0.4); }
       if (e.e === 'miss') spray(14, e.x, e.y, KINDS[e.k].color, 4, 0.35, 0.6, -2);
       if (e.e === 'boost') { spray(34, e.x, e.y, KINDS[e.k].color, 6, 0.42, 0.9, -5); boom(e.x, e.y, KINDS[e.k].color, 2, 0.4, 0.5); }
     },
@@ -445,7 +481,10 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
         const pose = won ? 4 : WRAP[caught] ? 0 : caught || v.hurt > 0 ? 3 : !p.ground ? 1 : running && step % 2 === 0 ? 1 + step / 2 : 0;
         v.pose.geometry = POSES[pose]; v.body.scale.x = side; v.body.rotation.z = -vx * 0.012;
         v.body.position.y = running ? Math.abs(Math.sin(v.walk * Math.PI)) * 0.1 : 0;
-        v.arm.visible = pose < 3 && !WRAP[caught]; v.arm.position.x = v.ax * side; v.arm.rotation.z = aim; v.arm.scale.y = side; // mirrored so the gun is never upside down
+        const rolling = won ? undefined : rollFrame(p); v.roll.visible = rolling !== undefined; v.body.visible = !v.roll.visible;
+        if (v.roll.visible) { v.roll.geometry = ROLL_GEO[rolling]; v.roll.scale.x = Math.sign(p.roll); }
+        v.arm.visible = pose < 3 && !WRAP[caught] && !v.roll.visible; v.arm.position.x = v.ax * side; v.arm.rotation.z = aim; v.arm.scale.y = side; // mirrored so the gun is never upside down
+        v.mod.visible = !!MOD_GLOW[p.inp.m]; if (v.mod.visible) v.mod.material = MOD_SKINS[p.inp.m - 1];
         v.gun.position.x = -Math.max(0, p.cd - 0.36) * 2; // recoil
         v.flames.forEach(f => { f.visible = p.jet; f.scale.set(1, 0.75 + Math.random() * 0.5, 1); });
         const worn = CAUGHT[caught], wrap = WRAP[caught]; v.trap.visible = !!(worn || wrap);
@@ -464,6 +503,8 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
           v.trap.material.opacity = 0.95 * (ending ? 0.3 + p.hold * 2 : 1);
         }
         v.blaze.visible = p.burn > 0; v.blaze.geometry = FRAMES[FIRE][Math.floor(t * 10) % 2]; v.blaze.scale.x = Math.floor(t * 5) % 2 ? 2.9 : -2.9;
+        v.bubble.visible = p.bubble > 0 && (p.bubble > 3 || Math.sin(t * 16) > -0.4); // flickers before it pops
+        if (v.bubble.visible) { const grow = 5.6 * Math.min(1, (20 - p.bubble) * 5 + 0.1), sway = Math.sin(t * 3.2) * 0.035; v.bubble.scale.set(grow * (1 + sway), grow * (1 - sway), 1); }
         v.guard.visible = p.armor > 0; v.guard.material.opacity = 0.1 + 0.2 * p.armor / MAX_ARMOR; v.guard.rotation.y = t;
         v.body.rotation.y = caught === 'spin' ? t * 14 : 0;
         if (p.dead) return;
@@ -481,7 +522,7 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
         if (k !== v.heldK) { v.gun.remove(v.held); v.heldK = k; v.held = null; if (k >= 0) { v.held = makePip(k); parasol(v.held).visible = false; v.held.scale.setScalar(0.44); v.held.position.set(0.55, 0.3, 0.05); v.gun.add(v.held); } }
       });
       sync('drops', S.drops, d => makePip(d.k), (v, d) => {
-        parasol(v).visible = !d.down;
+        parasol(v).visible = !d.down && !d.pull; if (d.pull && Math.random() < dt * 45) fx.add(d.x, d.y + 0.6, 0.2, 0, 0, 0, 0x58f0a0, 0.4, 0.45, 0, 2);
         const beat = t * 7 + d.id, inch = d.down ? Math.sin(beat * 2) * 0.06 : 0, go = Math.min(1, d.life * 2) * 1.6; // landed slugs hop along, and shrink away at the end
         const face = d.down && d.vx < 0 ? -1 : 1;
         v.position.set(d.x, d.y + (d.down ? Math.abs(Math.sin(beat)) * 0.14 : 0), -0.12 - (d.id % 12) * 0.04); // each at its own depth, behind the players
@@ -494,6 +535,7 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
         const pop = Math.min(1, Math.max(0, age - (v.userData.grown || 0)) * 9 + 0.05), size = 1.2 * (pop + Math.sin(pop * Math.PI) * 0.35);
         beast.scale.set(size * (1 + Math.sin(t * 26) * 0.05), size * side, size); beast.rotation.x = s.k === 6 ? age * 22 * side : Math.sin(t * 13) * 0.25 - 0.3 * side; // the cutter twists around its line of flight
         slug.scale.set(1.2, side, 1); slug.position.y = -0.45 * side; v.position.set(s.x, s.y, 0.2); v.rotation.z = lob ? grown ? -Math.PI / 2 * Math.min(1, (age - v.userData.grown) * 5) : 0 : Math.atan2(s.vy, s.vx); // lobbed slugs rise head up, then the beast dives face down
+        if (s.m && Math.random() < dt * 55) fx.add(s.x, s.y, -0.2, -s.vx * 0.05, -s.vy * 0.05, 0, MOD_GLOW[s.m], s.m === 2 ? 1.5 : 0.8, 0.45, 0, s.m === 2 ? 5 : 2); // the mod colours the trail
         for (let i = 0; i < (speed > 60 ? 6 : 4); i++) if (Math.random() < dt * 70) fx.add(s.x + (Math.random() - 0.5) * 0.9, s.y + (Math.random() - 0.5) * 0.9, -0.3, -s.vx * 0.1, -s.vy * 0.1, 0, i % 2 ? KINDS[s.k].color : SLUG_TRIM[s.k], 0.5 + Math.random() * 0.6, 0.5, 0, TRAIL[s.k]);
       });
       sync('patches', S.patches, p => p.air ? vineMesh() : hitMesh(THORN, 0, 4), (v, p) => {

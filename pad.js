@@ -1,14 +1,15 @@
 // On-screen controls: sized to the screen, shown when the device needs them, movable and resizable from Settings.
 const $ = id => document.getElementById(id), clamp = (v, a, b) => Math.min(Math.max(a, b), Math.max(a, v));
-export const ORDER = ['stick', 'fire', 'fly', 'sup'];
+export const ORDER = ['stick', 'fire', 'fly', 'sup', 'dodge'];
 
 // Where each control goes on a w x h screen: { stick: [centre x, centre y, width], ... }.
 // `saved` holds the player's own places as fractions of the screen and a size multiplier. `edge` is the notch margin: [top, right, bottom, left].
 export function layout(w, h, saved = {}, edge = [0, 0, 0, 0]) {
-  const base = Math.min(clamp(Math.min(w, h) * 0.36, 104, 180), (w - edge[1] - edge[3] - 48) / 2.3), size = { stick: base, fire: base * 0.74, fly: base * 0.56, sup: base * 0.54 };
+  const base = Math.min(clamp(Math.min(w, h) * 0.36, 104, 180), (w - edge[1] - edge[3] - 48) / 2.3), size = { stick: base, fire: base * 0.74, fly: base * 0.56, sup: base * 0.54, dodge: base * 0.54 };
   const m = 12, right = w - edge[1] - m, low = h - edge[2] - m, spots = {
     stick: [edge[3] + m + base / 2, low - base / 2], fire: [right - size.fire / 2, low - size.fire / 2],
     fly: [right - size.fire - 8 - size.fly / 2, low - size.fly / 2], sup: [right - size.sup / 2, low - size.fire - 8 - size.sup / 2],
+    dodge: [right - size.fire - 8 - size.fly / 2, low - size.fly - 8 - size.dodge / 2],
   };
   return Object.fromEntries(ORDER.map(id => {
     const own = saved[id], d = clamp(size[id] * (own?.[2] ?? 1), 44, Math.min(w, h) * 0.8), [x, y] = own ? [own[0] * w, own[1] * h] : spots[id];
@@ -46,6 +47,7 @@ export function createPad(press, change) {
     e.preventDefault(); e.stopPropagation(); parts[id].setPointerCapture(e.pointerId);
     const [x, y, d] = spots[id];
     if (!pad.classList.contains('edit')) return press(id, e, [x, y]);
+    pad.append(parts[id]); // the one you touch comes to the front, so its corner is never covered
     if (!hold) hold = { id, pointer: e.pointerId, grip: e.target.matches('.grip'), dx: x - e.clientX, dy: y - e.clientY, far: Math.hypot(e.clientX - x, e.clientY - y) || 1, d, k: set[way()][id]?.[2] ?? 1 };
   });
   addEventListener('pointermove', e => {

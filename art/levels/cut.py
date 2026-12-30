@@ -2,8 +2,8 @@
 # requires-python = ">=3.10"
 # dependencies = ["pillow", "numpy"]
 # ///
-"""Cuts the level sheets into sprites/: backgrounds, floor textures, the weather atlas, menu pictures and level trees.
-Run: uv run art/levels/cut.py"""
+"""Cuts the level sheets into sprites/: backgrounds, the weather atlas, menu pictures and level trees.
+floors.py makes the floors. Run: uv run art/levels/cut.py"""
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
@@ -42,22 +42,7 @@ if orchard.exists():
     thumbs.paste(Image.open(orchard).convert("RGB").resize((192, 108), Image.LANCZOS), (6 * 192, 0))
 thumbs.save(OUT / "levels.webp", quality=84)
 
-# floors: (left, top, right, bottom) of the walking surface, then of the front face
-sheet = Image.open(HERE / "ground.png").convert("RGB")
-FLOORS = {
-    "ice": ((335, 1305, 455, 1366), (304, 1376, 474, 1421)),
-    "lava": ((965, 1302, 1085, 1366), (940, 1374, 1108, 1422)),
-    "crystal": ((1474, 1322, 1498, 1337), (1578, 1379, 1746, 1422)),
-    "temple": ((335, 548, 640, 612), (1384, 543, 1543, 676)),
-    "metal": ((335, 799, 640, 868), (1383, 794, 1544, 926)),
-    "grass": ((335, 1058, 640, 1117), (1384, 1048, 1543, 1174)),
-}
-for name, boxes in FLOORS.items():
-    for part, box in zip(("top", "front"), boxes):
-        im = sheet.crop(box)
-        enlarge(im, min(4, 512 / im.width)).save(OUT / f"floor-{name}-{part}.webp", quality=86)
-
-# weather: 6 pictures in each of 5 rows. The bubble row is left in the sheet: no level is under water.
+# weather: 6 pictures in each of 5 rows. Of the bubble row only the big bubble is used, below.
 sheet, W, H = Image.open(HERE / "weather.png").convert("RGB"), 372, 134
 atlas = Image.new("RGBA", (6 * W, 5 * H))
 CENTRES, TOPS = [500, 865, 1230, 1593, 1957, 2322], [245, 447, 650, 853, 1259]
@@ -73,6 +58,9 @@ for r, top in enumerate(TOPS):
         a[..., 3] *= ramp(W)[None, :] * ramp(h)[:, None]
         atlas.paste(Image.fromarray(a.astype("uint8"), "RGBA"), (c * W, r * H + H - h))
 atlas.save(OUT / "weather.webp", quality=84, alpha_quality=60)
+
+bubble = alpha_out(sheet.crop([round(v * K) for v in (808, 1064, 922, 1178)]), 0.02)  # Springbell's bubble
+bubble.resize((360, 360), Image.LANCZOS).save(OUT / "bubble.webp", quality=88)
 
 for name in ["crystal", "lantern-willow", "emberwood", "frost-spire", "snow-cedar", "jungle", "banyan", "bramble"]:
     im = Image.open(HERE.parent / "trees" / f"{name}.png")
