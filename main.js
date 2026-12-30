@@ -1,0 +1,301 @@
+// Input, HUD, sound, bots game and online rooms (the host runs the match, guests send input).
+import { HEROES, MAPS, createGame, addPlayer, addDummy, step, movePlayer, aimPath, KINDS, DT, MAX_HP, MAX_ARMOR, MAX_ATTACK, MAX_SUPPORT, GOAL } from './sim.js';
+import { createView, heroSheet, TEAM } from './render.js';
+import { createPad } from './pad.js';
+
+const tags = new Map();
+const $ = id => document.getElementById(id), css = c => '#' + c.toString(16).padStart(6, '0');
+const ROOM = 'skysprout-skirmish-', touch = matchMedia('(pointer: coarse)').matches;
+const view = createView($('view'), touch);
+let S = createGame(5), mode = 'menu', meId = null, peer = null, link = null, guests = [], snaps = [], lag = 0, tickNo = 0;
+let events = [], mine = null;
+const me = () => S.players.find(p => p.id === meId);
+const inp = { l: false, r: false, u: false, f: false, g: false, a: 0, s: 0, z: 0 }, mouse = { x: 0.5, y: 0, on: !touch };
+
+// ---------- sound: tiny synth ----------
+let ac, muted = false;
+function blip(from, to, len, vol, type = 'triangle') {
+  if (!ac || muted || vol < 0.004) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + len);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + len);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(t + len);
+}
+const blasterFile = fetch('sounds/blaster.mp3').then(r => r.ok ? r.arrayBuffer() : Promise.reject(r.status)).catch(() => null);
+let blaster;
+function shot(vol) {
+  if (!ac || !blaster || muted || vol < 0.004) return;
+  const s = ac.createBufferSource(), g = ac.createGain();
+  s.buffer = blaster; g.gain.value = vol; s.connect(g).connect(ac.destination); s.start(0, 0.085); // the recording opens with 0.085 s of silence
+}
+function sound(e, v) {
+  if (e.e === 'fire') shot(0.6 * v);
+  if (e.e === 'burst') { const big = e.k === 2 ? 2 : 1; blip(170 / big, 38 / big, 0.45 * big, 0.3 * v, 'sawtooth'); blip(260 + e.k * 130, 90, 0.3, 0.12 * v); }
+  if (e.e === 'punch') blip(190, 55, 0.11, 0.3 * v, 'square');
+  if (e.e === 'slash') blip(2400, 500, 0.15, 0.1 * v, 'sawtooth');
+  if (e.e === 'bounce') blip(330, 760, 0.12, 0.14 * v, 'sine');
+  if (e.e === 'boost') blip(420, 1050, 0.35, 0.14 * v, 'sine');
+  if (e.e === 'catch' && e.id === meId) [523, 659, 880].forEach((f, i) => setTimeout(blip, i * 60, f, f, 0.14, 0.1));
+  if (e.e === 'free' && e.held === 'ice') [2600, 1900, 3100, 1400].forEach((f, i) => setTimeout(blip, i * 45, f, f * 0.6, 0.12, 0.1 * v, 'square')); // glassy cracks
+  if (e.e === 'free' && e.held === 'web') blip(900, 120, 0.22, 0.12 * v, 'sawtooth');
+  if (e.e === 'ko' && e.ash) blip(140, 40, 1.1, 0.16 * v, 'sawtooth');
+  else if (e.e === 'ko') blip(520, 70, 0.5, 0.2 * v, 'square');
+}
+
+// ---------- input ----------
+const KEYS = { KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r', KeyW: 'u', ArrowUp: 'u', Space: 'g' };
+function release() { for (const k of 'lrufg') inp[k] = false; }
+addEventListener('keydown', e => {
+  if (mode === 'menu' || settings.open || pad.editing || e.target.matches('input')) return;
+  if (e.code === 'KeyM' && !e.repeat) muted = !muted;
+  if (/^Digit[1-8]$/.test(e.code)) { const n = e.code[5] - 1; n < MAX_ATTACK ? pick('atk', n) : pick('sup', n - MAX_ATTACK); }
+  if (e.code === 'KeyQ' && !e.repeat) cycle('atk', 1);
+  if (e.code === 'KeyE' && !e.repeat) cycle('sup', 1);
+  if (KEYS[e.code]) { inp[KEYS[e.code]] = true; e.preventDefault(); }
+});
+// choose which carried slug fires next
+const slot = { atk: 's', sup: 'z' };
+const pick = (bag, i) => { if (i < (me()?.[bag].length ?? 0)) inp[slot[bag]] = i; };
+const cycle = (bag, d) => { const n = me()?.[bag].length; if (n) inp[slot[bag]] = (Math.min(inp[slot[bag]], n - 1) + d + n) % n; };
+let wheelAt = 0;
+addEventListener('wheel', e => { if (mode !== 'menu' && e.deltaY && performance.now() - wheelAt > 120) { wheelAt = performance.now(); cycle('atk', Math.sign(e.deltaY)); } });
+for (const bag of ['atk', 'sup']) $(bag).addEventListener('pointerdown', e => { const s = e.target.closest('.slot'); if (s) pick(bag, [...$(bag).children].indexOf(s)); });
+addEventListener('keyup', e => { if (KEYS[e.code]) inp[KEYS[e.code]] = false; });
+addEventListener('blur', release);
+addEventListener('contextmenu', e => { if (mode !== 'menu') e.preventDefault(); });
+const canvas = $('view'), sticks = new Map(), up = { stick: false, fly: false }; // sticks: what each finger holds
+const aiming = () => [...sticks.values()].some(s => s.kind !== 'stick' && s.kind !== 'fly' && s.aimed);
+const pad = createPad((kind, e, [x, y]) => { // a control was touched
+  if (e.pointerType === 'mouse') mouse.on = false;
+  const s = { kind, x: kind === 'stick' ? x : e.clientX, y: kind === 'stick' ? y : e.clientY }; sticks.set(e.pointerId, s); drag(s, e);
+  if (kind === 'fly') { up.fly = inp.u = true; pad.state('fly', 'on'); } else if (kind !== 'stick') pad.state(kind, 'aim');
+}, release);
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  if (e.pointerType === 'mouse') inp[e.button === 2 ? 'g' : 'f'] = true;
+  else { mouse.on = false; sticks.set(e.pointerId, { kind: e.clientX < innerWidth / 2 ? 'stick' : 'open', x: e.clientX, y: e.clientY }); } // bare screen works too: left half moves, right half aims
+});
+function drag(s, e) {
+  const dx = e.clientX - s.x, dy = s.y - e.clientY;
+  if (s.kind === 'stick') {
+    inp.l = dx < -14; inp.r = dx > 14; up.stick = dy > 18 && dy > Math.abs(dx) * 0.4; inp.u = up.stick || up.fly; pad.knob(dx, -dy); // walking is not flying
+    if ((inp.l || inp.r) && !aiming() && Math.cos(inp.a) * dx < 0) inp.a = Math.PI - inp.a; // face the way you walk
+  } else if (s.kind !== 'fly' && Math.hypot(dx, dy) > 14) { inp.a = Math.atan2(dy, dx); s.aimed = true; }
+}
+addEventListener('pointermove', e => { // on the window, so aim keeps tracking over the HUD
+  const s = sticks.get(e.pointerId); if (s) return drag(s, e);
+  if (e.pointerType === 'mouse') { mouse.on = true; mouse.x = e.clientX / innerWidth * 2 - 1; mouse.y = 1 - e.clientY / innerHeight * 2; }
+});
+function shoot(key, kind) { // held until the blaster is ready, so a quick second tap is not lost
+  inp[key] = true; pad.state(kind, 'on');
+  setTimeout(() => { inp[key] = false; pad.state(kind, ''); }, 90 + Math.max(0, me()?.cd ?? 0) * 1000);
+}
+function lift(e) {
+  const s = sticks.get(e.pointerId); sticks.delete(e.pointerId);
+  if (!s) { if (e.pointerType === 'mouse') inp.f = inp.g = false; return; }
+  if (s.kind === 'stick') { inp.l = inp.r = up.stick = false; inp.u = up.fly; pad.knob(0, 0); return; }
+  if (s.kind === 'fly') { up.fly = false; inp.u = up.stick; pad.state('fly', ''); return; }
+  const kind = s.kind === 'open' ? 'fire' : s.kind; pad.state(kind, '');
+  if (e.type === 'pointerup' && (s.aimed || s.kind !== 'open')) shoot(kind === 'sup' ? 'g' : 'f', kind); // lift the aiming thumb to fire; a plain tap fires where you already aim
+}
+addEventListener('pointerup', lift); addEventListener('pointercancel', lift);
+
+// ---------- settings ----------
+const settings = $('settings'), paused = () => mode === 'solo' && (settings.open || pad.editing); // online matches cannot stop for one player
+$('gear').onclick = () => { release(); $('sound').checked = !muted; settings.showModal(); };
+$('sound').onchange = () => { muted = !$('sound').checked; };
+$('settingsDone').onclick = () => settings.close();
+settings.addEventListener('click', e => { if (e.target === settings) settings.close(); }); // outside the card
+
+// ---------- match flow ----------
+const playerName = () => $('name').value.trim().slice(0, 14) || 'Warden';
+const picked = name => Number(document.querySelector(`[name=${name}]:checked`)?.value ?? 0), myHero = () => picked('hero'), demo = () => createGame(5, 'medium', picked('map')); // the match behind the menu
+function say(text) { $('status').textContent = text; }
+function show(next) {
+  mode = next; document.body.dataset.mode = next; release();
+  inp.s = inp.z = 0; view.reset(); view.aimLine(null); tags.forEach(t => t.remove()); tags.clear(); // ids start again in every match
+  if (next !== 'menu') document.activeElement?.blur();
+}
+function leave(message = '') {
+  peer?.destroy(); peer = link = mine = null; guests = []; snaps = []; meId = null;
+  S = demo(); $('room').textContent = ''; $('feed').replaceChildren(); show('menu'); say(message);
+}
+function begin(next, bots) {
+  S = createGame(bots, $('level').value, picked('map')); meId = addPlayer(S, playerName(), myHero()).id; show(next);
+}
+function wake() {
+  if (!ac) { ac = new AudioContext(); blasterFile.then(b => b && ac.decodeAudioData(b)).then(b => { blaster = b; }).catch(() => {}); }
+  ac.resume();
+  if (touch) document.documentElement.requestFullscreen?.().then(() => screen.orientation.lock('landscape')).catch(() => {}); // phones play sideways and full screen where they allow it
+  try { localStorage.setItem('skysprout-name', $('name').value); localStorage.setItem('skysprout-hero', myHero()); localStorage.setItem('skysprout-map', picked('map')); } catch { /* private mode */ }
+}
+const bots = () => Number($('bots').value);
+$('solo').onclick = () => { wake(); begin('solo', bots()); if (!bots()) { Object.assign(me(), { x: 6, y: 0 }); addDummy(S); } }; // no bots: practice on a dummy
+$('bots').onchange = () => { $('solo').textContent = bots() ? 'Play with bots' : 'Practice on a dummy'; };
+$('leave').onclick = () => leave();
+
+// ---------- online rooms ----------
+const PROBLEMS = { 'peer-unavailable': 'No room with that code. Check it with your friend.', network: 'Cannot reach the matchmaking service. Check your connection.', 'browser-incompatible': 'This browser cannot open online rooms.' };
+$('host').onclick = () => {
+  wake(); if (!window.Peer) return say('Online play did not load. Check your connection and reload.');
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(5)), n => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[n % 31]).join('');
+  say('Opening a room…'); peer?.destroy();
+  const host = peer = new Peer(ROOM + code);
+  host.on('open', () => { if (mode === 'menu') begin('host', bots()); $('room').textContent = 'Room code: ' + code; });
+  host.on('error', e => { if (peer !== host) return; if (mode === 'menu') { host.destroy(); say(PROBLEMS[e.type] ?? 'Could not open a room. Try again.'); } });
+  host.on('connection', c => c.on('open', () => {
+    const p = addPlayer(S, String(c.metadata?.name ?? '').trim().slice(0, 14) || 'Friend', c.metadata?.hero);
+    if (!p) { c.send({ full: true }); return setTimeout(() => c.close(), 500); }
+    const guest = { c, id: p.id, heard: performance.now() }; guests.push(guest);
+    c.send({ you: p.id });
+    c.on('data', d => {
+      guest.heard = performance.now();
+      const q = S.players.find(p => p.id === guest.id);
+      if (!q || !d || !Number.isFinite(d.a)) return; // guests are untrusted: accept only buttons and an angle
+      q.inp = { l: !!d.l, r: !!d.r, u: !!d.u, f: !!d.f, g: !!d.g, a: d.a, s: [0, 1, 2, 3, 4].includes(d.s) ? d.s : 0, z: [0, 1, 2].includes(d.z) ? d.z : 0 };
+    });
+    c.on('close', () => drop(guest));
+  }));
+};
+function drop(guest) {
+  guests = guests.filter(g => g !== guest); guest.c.close();
+  S.players = S.players.filter(p => p.id !== guest.id);
+}
+$('joinForm').onsubmit = e => {
+  e.preventDefault(); wake(); if (!window.Peer) return say('Online play did not load. Check your connection and reload.');
+  const code = $('code').value.trim().toUpperCase(); if (code.length !== 5) return say('Room codes have 5 characters.');
+  say('Joining…'); peer?.destroy();
+  const guest = peer = new Peer();
+  const late = setTimeout(() => { if (peer === guest && mode === 'menu') leave('Could not connect. A strict network may be blocking it.'); }, 15000);
+  guest.on('error', err => { clearTimeout(late); if (peer === guest) leave(PROBLEMS[err.type] ?? 'The connection failed. Try again.'); });
+  guest.on('open', () => {
+    const c = guest.connect(ROOM + code, { metadata: { name: playerName(), hero: myHero() } });
+    c.on('data', d => {
+      if (peer !== guest) return;
+      if (d.full) return leave('That room is full.');
+      if (d.you) { clearTimeout(late); link = c; meId = d.you; snaps = []; return; }
+      if (!link) return;
+      snaps.push(d); if (snaps.length > 2) snaps.shift(); lag = 0;
+      d.ev.forEach(play);
+      if (mode === 'menu') { show('guest'); $('room').textContent = 'Room code: ' + code; }
+    });
+    c.on('close', () => { if (peer === guest) leave('The host closed the room.'); });
+  });
+};
+
+const round = (k, v) => typeof v === 'number' ? Math.round(v * 100) / 100 : v;
+function broadcast() {
+  const { players, drops, shots, patches, time, phase, map } = S;
+  const snap = JSON.parse(JSON.stringify({ players: players.map(({ ai, ...p }) => p), drops, shots, patches, time, phase, map, ev: events }, round));
+  for (const g of guests) if (g.c.open) g.c.send(snap);
+}
+function tick() {
+  tickNo++;
+  if (mode === 'guest') {
+    if (tickNo % 2 === 0 && link?.open) link.send(inp);
+    const real = snaps.at(-1)?.players.find(p => p.id === meId);
+    if (!real) return;
+    if (!mine || real.dead || Math.hypot(real.x - mine.x, real.y - mine.y) > 4) mine = { ...real };
+    const { x, y, vx, vy } = mine;
+    mine = { ...real, x, y, vx, vy, ground: mine.ground, inp: { ...inp } };
+    if (!real.dead) { movePlayer(mine, DT); mine.x += (real.x - mine.x) * 0.04; mine.y += (real.y - mine.y) * 0.04; } // predict, then ease to the host's truth
+    return;
+  }
+  const p = me(); if (p) p.inp = { ...inp };
+  step(S); S.ev.forEach(play); events.push(...S.ev); S.ev = [];
+  if (mode === 'host' && tickNo % 3 === 0) {
+    broadcast();
+    for (const g of [...guests]) if (performance.now() - g.heard > 8000) drop(g);
+  }
+  if (tickNo % 3 === 0) events = [];
+}
+// A worker clock keeps the host's match running when its tab is in the background.
+let last = performance.now(), owed = 0;
+new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),8)']))).onmessage = () => {
+  const now = performance.now(); owed = Math.min(0.2, owed + (now - last) / 1000); last = now;
+  if (paused()) owed = 0;
+  while (owed >= DT) { owed -= DT; tick(); }
+};
+
+function guestState(dt) {
+  const [a, b] = [snaps[0], snaps.at(-1)]; lag += dt;
+  const t = Math.min(1, lag / 0.05), mix = key => b[key].map(o => {
+    const from = a[key].find(q => q.id === o.id);
+    return from && Math.abs(from.x - o.x) < 5 ? { ...o, x: from.x + (o.x - from.x) * t, y: from.y + (o.y - from.y) * t } : o;
+  });
+  return { ...b, players: mix('players').map(p => p.id === meId && mine ? mine : p), drops: mix('drops'), shots: mix('shots') };
+}
+
+// ---------- HUD ----------
+function el(tag, cls, text = '') { const n = document.createElement(tag); n.className = cls; n.textContent = text; return n; }
+function play(e) {
+  const p = me(), v = p ? Math.max(0, 1 - Math.hypot(e.x - p.x, e.y - p.y) / 26) : 0.3;
+  view.event(e, v); if (mode !== 'menu') sound(e, v);
+  if (e.e === 'ko' && mode !== 'menu') {
+    const row = el('li', ''); row.append(e.by ? el('b', '', e.by) : '', e.by ? ' knocked out ' : '', el('b', '', e.who), e.by ? '' : ' took a tumble');
+    $('feed').append(row); setTimeout(() => row.remove(), 4500); if ($('feed').children.length > 4) $('feed').firstChild.remove();
+  }
+}
+function hud() {
+  for (const p of S.players) {
+    let t = tags.get(p.id);
+    if (!t) { t = el('div', 'tag'); t.append(el('span', '', p.name), el('i', 'life')); t.style.setProperty('--c', css(TEAM[p.color])); $('tags').append(t); tags.set(p.id, t); }
+    const [x, y] = view.project(p.x, p.y + 2.5);
+    t.style.transform = `translate(${x}px,${y}px) translate(-50%,-100%)`; t.hidden = p.dead > 0 || mode === 'menu'; t.lastChild.style.setProperty('--h', p.hp / MAX_HP * 100 + '%');
+  }
+  for (const [id, t] of tags) if (!S.players.some(p => p.id === id)) { t.remove(); tags.delete(id); }
+  const p = me(); if (!p || mode === 'menu') return;
+  $('hp').style.setProperty('--h', p.hp / MAX_HP * 100 + '%'); $('wind').style.width = p.fuel * 100 + '%';
+  $('armor').style.width = p.armor / MAX_ARMOR * 100 + '%'; $('armorRow').hidden = p.armor <= 0;
+  for (const [bag, max, sel, empty] of [['atk', MAX_ATTACK, p.inp.s, 'No attack slugs. Catch one falling from the sky'], ['sup', MAX_SUPPORT, p.inp.z, 'No support slugs']]) {
+    const at = Math.min(sel, p[bag].length - 1), v = p[bag].join() + '/' + at; if ($(bag).dataset.v === v) continue;
+    $(bag).dataset.v = v;
+    $(bag).replaceChildren(...Array.from({ length: max }, (_, i) => { const k = p[bag][i], s = el('div', i === at ? 'slot on' : 'slot'); if (k !== undefined) { const im = new Image(); im.src = view.portraits[k]; im.alt = KINDS[k].name; s.append(im); } return s; }));
+    $(bag + 'Next').textContent = at < 0 ? empty : KINDS[p[bag][at]].info;
+  }
+  const held = p.hold > 0 && p.held, left = t => ' ' + Math.ceil(t);
+  $('state').textContent = p.dead ? '' : held ? { ice: 'Frozen', web: 'Trapped in a web', shock: 'Shocked', spin: 'Spinning' }[held] + left(p.hold) : p.drunk > 0 ? 'Dizzy' + left(p.drunk) : p.burn > 0 ? 'Burning' + left(p.burn) : '';
+  const secs = Math.max(0, Math.ceil(S.time)), over = S.phase === 'over', order = [...S.players].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
+  $('clock').textContent = over ? '0:00' : Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+  const key = order.map(q => q.id + ':' + q.kills).join(); if ($('board').dataset.v !== key) {
+    $('board').dataset.v = key;
+    $('board').replaceChildren(...order.map(q => { const r = el('li', q.id === meId ? 'me' : ''); r.style.setProperty('--c', css(TEAM[q.color])); r.append(el('span', '', q.name), el('b', '', q.kills)); return r; }));
+  }
+  $('banner').hidden = !over && !p.dead;
+  $('banner').firstElementChild.textContent = over ? (order[0].id === meId ? 'You win the skirmish' : order[0].name + ' wins the skirmish') : 'Knocked out';
+  $('banner').lastElementChild.textContent = (over ? 'Next match in ' + secs : 'Back in ' + Math.ceil(p.dead)) + '…';
+}
+
+// ---------- start ----------
+for (const kind of ['attack', 'support']) $(kind).replaceChildren(...KINDS.flatMap((k, i) => {
+  if (!!k.support !== (kind === 'support')) return [];
+  const li = el('li', ''), art = el('div', 'art'), pics = [view.formPics[i], view.portraits[i]].map((src, n) => { const im = new Image(); im.src = src; im.alt = n ? k.name : k.form; return im; });
+  art.style.setProperty('--c', css(k.color)); art.append(...pics); li.append(art, el('b', '', k.name), el('span', '', k.info)); return [li];
+}));
+$('heroes').append(...HEROES.map((name, i) => {
+  const card = el('label', ''), radio = el('input', ''), pic = el('i', ''); Object.assign(radio, { type: 'radio', name: 'hero', value: i, checked: i === 0 });
+  pic.style.backgroundImage = `url(${heroSheet(i)})`; card.append(radio, pic, el('span', '', name)); return card;
+}));
+$('maps').append(...MAPS.map((name, i) => {
+  const card = el('label', ''), radio = el('input', ''), pic = el('i', ''); Object.assign(radio, { type: 'radio', name: 'map', value: i, checked: i === 0 });
+  pic.style.backgroundPosition = i / (MAPS.length - 1) * 100 + '% 0'; card.append(radio, pic, el('span', '', name)); return card;
+}));
+$('maps').onchange = () => { S.map = picked('map'); }; // the menu shows the level behind it
+$('goal').textContent = GOAL;
+try { $('name').value = localStorage.getItem('skysprout-name') ?? ''; document.querySelector(`[name=hero][value="${Number(localStorage.getItem('skysprout-hero'))}"]`).checked = true; document.querySelector(`[name=map][value="${Number(localStorage.getItem('skysprout-map'))}"]`).checked = true; } catch { /* private mode */ }
+S = demo();
+if (window.claude) document.body.classList.add('no-online'); // artifact pages block WebRTC
+show('menu');
+let shown = performance.now();
+view.renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min(0.1, (now - shown) / 1000); shown = now;
+  if (mode === 'guest' && snaps.length) S = guestState(dt);
+  const p = me();
+  if (p && mouse.on) { const at = view.aimPoint(mouse.x, mouse.y); if (at) inp.a = Math.atan2(at.y - p.y - 0.95, at.x - p.x); }
+  const alive = mode !== 'menu' && p && !p.dead, dizzy = alive && p.drunk > 0;
+  view.aimLine(!alive ? null : aimPath(p) ?? (aiming() ? [[p.x, p.y], [p.x + Math.cos(inp.a) * 7, p.y + 0.95 + Math.sin(inp.a) * 7]] : null)); // a finger hides the target, so touch aiming always gets a line
+  $('blind').style.opacity = alive ? Math.max(0, Math.min(1, p.blind / 0.8)) : 0; // solid white, fading at the end
+  canvas.classList.toggle('dizzy', !!dizzy);
+  view.draw(S, mode === 'menu' ? null : p, dt); hud();
+});
+window.game = { get state() { return S; }, get mode() { return mode; }, get me() { return me(); }, get inp() { return inp; }, view };
