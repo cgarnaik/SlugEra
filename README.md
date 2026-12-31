@@ -15,6 +15,7 @@ npm start
 Then open http://localhost:5173.
 
 - **Alone:** choose 1 to 7 bots and Easy, Medium or Hard. Choose 0 bots to practise on a dummy.
+- **Quick match:** joins an open game with other people on the same site, or opens one with your bots until someone arrives.
 - **Friends on your Wi-Fi:** they open `http://<your computer's IP>:5173`. You press **Host for friends** and they type your 5-character room code.
 - **Friends elsewhere:** upload this folder to any static host (GitHub Pages, Netlify, itch.io) and share the link.
 
@@ -36,6 +37,8 @@ The first to 12 knockouts wins, or whoever leads after 4 minutes. A match holds 
 | Mute | M | |
 
 Touch controls appear by themselves on touch screens. The gear opens the settings, where you can show or hide them, and move or resize each button.
+
+Your first match teaches these one at a time with small picture hints, and an arrow points at the slug to catch and the foe to hit. The settings can show them again.
 
 ## Tips
 
@@ -101,6 +104,7 @@ The game is plain JavaScript modules with no build step. [three.js](https://thre
 | `render.js` | Draws everything: levels, characters, effects, weather, camera |
 | `main.js` | Input, on-screen bars, sound, game clock, online rooms |
 | `demo.js` | The short scenes that open from the slug cards in the menu |
+| `learn.js` | First-match hints |
 | `pad.js` | Touch controls |
 | `shop.js` | Coins, buying and fitting mods |
 | `index.html` | The page and its styles |
@@ -119,7 +123,7 @@ I wrote the physics myself; there is no physics engine. One unit is one metre.
 - **Gravity and jetpack:** gravity is 26 m/s² and falling tops out at 22 m/s. The jetpack pushes up at 50 m/s², up to 10.5 m/s, and burns fuel.
 - **Fast slugs:** each slug moves in small sub-steps of at most 0.35 m, so it can't pass through a wall or a player between frames.
 - **Bounces:** Longsight flips its sideways or upward speed at each wall. Its aim line uses the same code as the shot, so the line is always right.
-- **Bubble:** a slug that hits the bubble is reflected off the circle and then belongs to the player inside.
+- **Bubble:** a slug that hits the bubble flies straight back at whoever fired it, and then belongs to the player inside.
 - **Blasts:** hits push players away. In large blasts the damage falls by up to half towards the edge.
 - **Knucklefin:** the number of punches depends on how far the slug was fired: 8 up close, 5 from about 8.5 m.
 - **Seeking Chip:** turns a slug by a limited angle each step, towards the nearest foe that is ahead and in view.
@@ -134,6 +138,7 @@ I wrote the physics myself; there is no physics engine. One unit is one metre.
 ## Online play
 
 - **The host decides:** one player's browser runs the real match. The others send only their buttons and aim, about 30 times a second, and the host checks everything it receives.
+- **Quick match:** six shared room names for each site. The game tries to open the first. If someone already runs it, you join them; if it is full, it tries the next.
 - **Snapshots:** the host sends the state of the match 20 times a second, and each guest's screen blends between the last two.
 - **Prediction:** a guest moves their own character at once with the same movement code, then eases towards the host's position. This hides the delay.
 - **Background tabs:** the clock runs in a Web Worker, so the match keeps going when the host switches tabs.

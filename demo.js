@@ -2,7 +2,7 @@
 import { KINDS, DT, createGame, addPlayer, step } from './sim.js';
 
 const HERO = { x: 3, y: 2 }, CHEST = 0.95, at = (x, y) => Math.atan2(y - HERO.y - CHEST, x - HERO.x);
-const CLEAN = { vx: 0, vy: 0, hp: 100, armor: 0, cd: 0, dead: 0, safe: 0, dodge: 0, bubble: 0, burn: 0, held: '', hold: 0, grace: 0, blind: 0, drunk: 0, punch: null };
+const CLEAN = { vx: 0, vy: 0, hp: 100, armor: 0, cd: 0, dead: 0, safe: 0, dodge: 0, bubble: 0, burn: 0, held: '', hold: 0, grace: 0, blind: 0, drunk: 0, punch: null, raise: 0, toss: -1 };
 const ASH = ['It burns the foe to ash', 'The shock leaves only ash', 'The blast leaves only ash'];
 
 // Each part: what it says, how long it lasts, where the foe stands, where to aim. `keep` carries the last part's effect over.

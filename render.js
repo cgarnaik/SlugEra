@@ -109,7 +109,7 @@ function makePlayer({ color, hero }) {
   const mod = new THREE.Mesh(MOD_GEO, MOD_SKINS[0]); mod.visible = false; mod.position.set(0.95, -0.12, 0.04); gun.add(mod);
   const roll = new THREE.Mesh(ROLL_GEO[0], ROLLS[hero]); roll.castShadow = true; roll.visible = false; roll.position.z = 0.05; root.add(roll);
   const bubble = new THREE.Mesh(MOD_GEO, BUBBLE); bubble.position.set(0, 0.95, 0.5); bubble.visible = false; root.add(bubble);
-  return { roll, bubble, mod, trap, blaze, guard, root, body, pose, ax, gun, flames, arm, held: null, heldK: -1, walk: 0, hp: 0, hurt: 0, caught: '', stuck: 0 };
+  return { roll, bubble, mod, trap, blaze, guard, root, body, pose, ax, ay, gun, flames, arm, held: null, heldK: -1, walk: 0, up: 0, hp: 0, hurt: 0, caught: '', stuck: 0 };
 }
 
 // ---------- painted hit effects: art/effects/cut.py makes the sheet, 5 frames in each of 8 rows ----------
@@ -483,7 +483,8 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
         v.body.position.y = running ? Math.abs(Math.sin(v.walk * Math.PI)) * 0.1 : 0;
         const rolling = won ? undefined : rollFrame(p); v.roll.visible = rolling !== undefined; v.body.visible = !v.roll.visible;
         if (v.roll.visible) { v.roll.geometry = ROLL_GEO[rolling]; v.roll.scale.x = Math.sign(p.roll); }
-        v.arm.visible = pose < 3 && !WRAP[caught] && !v.roll.visible; v.arm.position.x = v.ax * side; v.arm.rotation.z = aim; v.arm.scale.y = side; // mirrored so the gun is never upside down
+        v.arm.visible = pose < 3 && !WRAP[caught] && !v.roll.visible; v.arm.position.x = v.ax * side; const raised = p.toss >= 0 && (p.raise > 0 || p.cd > 0.2); v.up += ((raised ? 1 : 0) - v.up) * (1 - Math.exp(-(raised ? 24 : 12) * dt)); // the hand goes up for a lobbed slug, then back to the aim
+        v.arm.rotation.z = aim + Math.atan2(Math.sin(Math.PI / 2 - aim), Math.cos(Math.PI / 2 - aim)) * v.up; v.arm.scale.y = side; v.arm.position.x += side * 0.3 * v.up; v.arm.position.y = v.ay + 0.25 * v.up; // clear of the face // mirrored so the gun is never upside down
         v.mod.visible = !!MOD_GLOW[p.inp.m]; if (v.mod.visible) v.mod.material = MOD_SKINS[p.inp.m - 1];
         v.gun.position.x = -Math.max(0, p.cd - 0.36) * 2; // recoil
         v.flames.forEach(f => { f.visible = p.jet; f.scale.set(1, 0.75 + Math.random() * 0.5, 1); });
@@ -518,7 +519,7 @@ export function createView(canvas, low) { // low: phones and tablets get no shad
         if (p.drunk > 0) puff(22, Math.random() < 0.5 ? 0xd267c8 : 0x7fe0d2, 2.5, 0.32);
         if (p.jet && Math.random() < dt * 70) fx.add(p.x - (right ? 0.5 : -0.5), p.y + 0.8, 0.3, (Math.random() - 0.5) * 2, -7, 0, Math.random() < 0.5 ? 0xffb35a : 0xfffaf0, 0.3, 0.4);
         if (p.burn > 0 && Math.random() < dt * 40) fx.add(p.x + Math.random() - 0.5, p.y + Math.random() * 1.5, 0.5, 0, 3, 0, 0xff8a3d, 0.35, 0.4);
-        const k = loaded(p) ?? -1;
+        const k = p.raise > 0 ? p.toss : loaded(p) ?? -1; // the hand shows what it is about to fire
         if (k !== v.heldK) { v.gun.remove(v.held); v.heldK = k; v.held = null; if (k >= 0) { v.held = makePip(k); parasol(v.held).visible = false; v.held.scale.setScalar(0.44); v.held.position.set(0.55, 0.3, 0.05); v.gun.add(v.held); } }
       });
       sync('drops', S.drops, d => makePip(d.k), (v, d) => {

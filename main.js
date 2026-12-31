@@ -4,6 +4,7 @@ import { createView, heroSheet, TEAM } from './render.js';
 import { createPad } from './pad.js';
 import { createShop } from './shop.js';
 import { createDemo } from './demo.js';
+import { createLessons } from './learn.js';
 
 const tags = new Map();
 const $ = id => document.getElementById(id), css = c => '#' + c.toString(16).padStart(6, '0');
@@ -123,7 +124,7 @@ const picked = name => Number(document.querySelector(`[name=${name}]:checked`)?.
 function say(text) { $('status').textContent = text; }
 function show(next) {
   mode = next; document.body.dataset.mode = next; release();
-  inp.s = inp.z = 0; view.reset(); view.aimLine(null); tags.forEach(t => t.remove()); tags.clear(); // ids start again in every match
+  inp.s = inp.z = 0; view.reset(); view.aimLine(null); gifted = false; tags.forEach(t => t.remove()); tags.clear(); // ids start again in every match
   if (next !== 'menu') document.activeElement?.blur();
 }
 function leave(message = '') {
@@ -143,10 +144,10 @@ function wake() {
   try { localStorage.setItem('skysprout-name', $('name').value); localStorage.setItem('skysprout-hero', myHero()); localStorage.setItem('skysprout-map', picked('map')); } catch { /* private mode */ }
 }
 const bots = () => Number($('bots').value);
-$('solo').onclick = () => { wake(); begin('solo', bots()); if (!bots()) { Object.assign(me(), { x: 6, y: 0 }); addDummy(S); } }; // no bots: practice on a dummy
+$('solo').onclick = () => { wake(); peer?.destroy(); peer = null; begin('solo', bots()); if (!bots()) { Object.assign(me(), { x: 6, y: 0 }); addDummy(S); } }; // no bots: practice on a dummy
 $('bots').onchange = () => { $('solo').textContent = bots() ? 'Play with bots' : 'Practice on a dummy'; };
 addEventListener('pageshow', () => $('bots').onchange()); // the browser may bring back an earlier choice
-$('leave').onclick = () => leave();
+$('leave').onclick = () => { settings.close(); leave(); };
 
 // ---------- slug demo: a card in the menu shows its slug at work ----------
 let trial = null, cameFrom = null;
@@ -161,13 +162,28 @@ $('demoClose').onclick = closeDemo;
 
 // ---------- online rooms ----------
 const PROBLEMS = { 'peer-unavailable': 'No room with that code. Check it with your friend.', network: 'Cannot reach the matchmaking service. Check your connection.', 'browser-incompatible': 'This browser cannot open online rooms.' };
+const LOST = 'Could not connect. A strict network may be blocking it.';
+const ready = () => { wake(); if (!window.Peer) say('Online play did not load. Check your connection and reload.'); return !!window.Peer; };
 $('host').onclick = () => {
-  wake(); if (!window.Peer) return say('Online play did not load. Check your connection and reload.');
+  if (!ready()) return;
   const code = Array.from(crypto.getRandomValues(new Uint8Array(5)), n => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[n % 31]).join('');
-  say('Opening a room…'); peer?.destroy();
-  const host = peer = new Peer(ROOM + code);
-  host.on('open', () => { if (mode === 'menu') begin('host', bots()); $('room').textContent = 'Room code: ' + code; });
-  host.on('error', e => { if (peer !== host) return; if (mode === 'menu') { host.destroy(); say(PROBLEMS[e.type] ?? 'Could not open a room. Try again.'); } });
+  say('Opening a room…'); openRoom(code, 'Room code: ' + code);
+};
+// Quick match: a few rooms everyone on this site knows. Open the first; if someone already runs it, join them; if it is full, go on to the next.
+// Opening comes first because a taken name is refused at once, while asking for a room that does not exist takes 5 seconds.
+// shortcut: a player can open room 1 while room 2 has space, list rooms on a server if that splits people up.
+const OPEN = Array.from({ length: 6 }, (_, i) => `open-${location.hostname.replace(/[^a-z0-9]+/gi, '-') || 'local'}-${i + 1}`);
+function quick(n = 0) {
+  if (n >= OPEN.length) return leave('Every open game is full. Try again soon.');
+  say('Looking for a game…');
+  openRoom(OPEN[n], 'Open game: others can join', () => joinRoom(OPEN[n], 'Open game', 12000, why => quick(why === 'missing' ? n : n + 1)));
+}
+$('quick').onclick = () => { if (ready()) quick(); };
+function openRoom(id, label, taken) { // `taken`: what to do when someone else runs it
+  peer?.destroy();
+  const host = peer = new Peer(ROOM + id);
+  host.on('open', () => { if (peer !== host) return; if (mode === 'menu') begin('host', bots()); $('room').textContent = label; });
+  host.on('error', e => { if (peer !== host || mode !== 'menu') return; host.destroy(); if (e.type === 'unavailable-id' && taken) return taken(); say(PROBLEMS[e.type] ?? 'Could not open a room. Try again.'); });
   host.on('connection', c => c.on('open', () => {
     const p = addPlayer(S, String(c.metadata?.name ?? '').trim().slice(0, 14) || 'Friend', c.metadata?.hero);
     if (!p) { c.send({ full: true }); return setTimeout(() => c.close(), 500); }
@@ -187,26 +203,29 @@ function drop(guest) {
   S.players = S.players.filter(p => p.id !== guest.id);
 }
 $('joinForm').onsubmit = e => {
-  e.preventDefault(); wake(); if (!window.Peer) return say('Online play did not load. Check your connection and reload.');
+  e.preventDefault(); if (!ready()) return;
   const code = $('code').value.trim().toUpperCase(); if (code.length !== 5) return say('Room codes have 5 characters.');
-  say('Joining…'); peer?.destroy();
-  const guest = peer = new Peer();
-  const late = setTimeout(() => { if (peer === guest && mode === 'menu') leave('Could not connect. A strict network may be blocking it.'); }, 15000);
-  guest.on('error', err => { clearTimeout(late); if (peer === guest) leave(PROBLEMS[err.type] ?? 'The connection failed. Try again.'); });
+  say('Joining…'); joinRoom(code, 'Room code: ' + code, 15000, why => leave(why === 'full' ? 'That room is full.' : why === 'late' ? LOST : PROBLEMS['peer-unavailable']));
+};
+function joinRoom(id, label, patience, none) { // `none(why)` runs when the room does not take us in: full, missing or late
+  peer?.destroy(); link = null;
+  const guest = peer = new Peer(), give = why => { clearTimeout(late); if (peer === guest && mode === 'menu') none(why); };
+  const late = setTimeout(give, patience, 'late');
+  guest.on('error', err => { if (err.type === 'peer-unavailable') return give('missing'); clearTimeout(late); if (peer === guest) leave(PROBLEMS[err.type] ?? 'The connection failed. Try again.'); });
   guest.on('open', () => {
-    const c = guest.connect(ROOM + code, { metadata: { name: playerName(), hero: myHero() } });
+    const c = guest.connect(ROOM + id, { metadata: { name: playerName(), hero: myHero() } });
     c.on('data', d => {
       if (peer !== guest) return;
-      if (d.full) return leave('That room is full.');
+      if (d.full) return give('full');
       if (d.you) { clearTimeout(late); link = c; meId = d.you; snaps = []; return; }
       if (!link) return;
       snaps.push(d); if (snaps.length > 2) snaps.shift(); lag = 0;
       d.ev.forEach(play);
-      if (mode === 'menu') { show('guest'); $('room').textContent = 'Room code: ' + code; }
+      if (mode === 'menu') { show('guest'); $('room').textContent = label; }
     });
-    c.on('close', () => { if (peer === guest) leave('The host closed the room.'); });
+    c.on('close', () => { if (peer === guest && link === c) leave('The host closed the room.'); });
   });
-};
+}
 
 const round = (k, v) => typeof v === 'number' ? Math.round(v * 100) / 100 : v;
 function broadcast() {
@@ -295,6 +314,33 @@ function hud() {
   $('banner').lastElementChild.textContent = (over ? 'Next match in ' + secs : 'Back in ' + Math.ceil(p.dead)) + '…';
 }
 
+// ---------- first-match hints ----------
+const LEARNED = 'skysprout-learned';
+let lessons, tipOn = '', praise = 0, gifted = false;
+try { lessons = createLessons(JSON.parse(localStorage.getItem(LEARNED))); } catch { lessons = createLessons(); } // private mode or damaged
+const HINTS = { // keys or a picture for a keyboard, the control's own picture for touch, and as few words as will do
+  move: [['A', 'D'], 'stick', 'Move'], fly: [['W'], 'fly', 'Hold to fly'], catch: [[], '', 'Catch this slug'], fire: [['mouse'], 'fire', 'Aim and click', 'Drag to aim, let go'],
+  goal: [[], '', `First to ${GOAL} knockouts wins`], dodge: [['Shift'], 'dodge', 'Dodge'], support: [['Space'], 'sup', 'Use your support slug'],
+};
+function hint(p, dt) {
+  const live = playing() && p && S.phase === 'play' && !paused(), had = lessons.done.size, { tip = '', target, up } = live ? lessons.watch(p, S, dt) : {};
+  if (lessons.done.size > had) { try { localStorage.setItem(LEARNED, JSON.stringify([...lessons.done])); } catch { /* private mode */ } if (lessons.done.has(tipOn) && tipOn !== 'goal') praise = 0.6; }
+  if (tip === 'catch' && !target && !gifted && mode !== 'guest') { gifted = true; S.drops.push({ id: S.uid++, k: 0, x: Math.max(-33, Math.min(33, p.x + (Math.cos(p.inp.a) < 0 ? -4 : 4))), y: p.y + 7, down: false, life: 18 }); } // nobody waits for the first slug
+  praise -= dt; const box = $('hint'), now = !live ? '' : praise > 0 ? tipOn : tip, by = document.body.classList.contains('touch');
+  box.classList.toggle('ok', live && praise > 0);
+  if (now !== tipOn || box.dataset.by !== String(by)) {
+    tipOn = now; box.dataset.by = by; document.body.dataset.tip = now;
+    if (now) { const [keys, pad, text, touchText = text] = HINTS[now]; let pic; if (by && pad || now === 'catch') { pic = new Image(); pic.src = by && pad ? `sprites/ui-${pad}.webp` : view.portraits[0]; pic.alt = ''; }
+      box.replaceChildren(...pic ? [pic] : keys.map(k => el(k === 'mouse' ? 'i' : 'kbd', '', k === 'mouse' ? '' : k)), el('span', '', by ? touchText : text)); }
+  }
+  box.hidden = !now;
+  const mark = $('mark'); mark.hidden = !target || praise > 0; if (mark.hidden) return;
+  if (tip === 'catch') { const pic = box.querySelector('img'), src = view.portraits[target.k]; if (pic && pic.getAttribute('src') !== src) pic.src = src; }
+  const [x, y] = view.project(target.x, target.y + up), cx = Math.max(40, Math.min(innerWidth - 40, x)), cy = Math.max(130, Math.min(innerHeight * (by ? 0.56 : 0.9), y)); // off the screen, or under the thumbs: wait at the edge and point there
+  mark.style.transform = `translate(${cx}px,${cy}px) rotate(${Math.hypot(x - cx, y - cy) > 30 ? Math.atan2(y - cy, x - cx) - Math.PI / 2 : 0}rad)`;
+}
+$('tipsAgain').onclick = () => { lessons.reset(); try { localStorage.removeItem(LEARNED); } catch { /* private mode */ } settings.close(); };
+
 // ---------- start ----------
 for (const kind of ['attack', 'support']) $(kind).replaceChildren(...KINDS.flatMap((k, i) => {
   if (!!k.support !== (kind === 'support')) return [];
@@ -312,6 +358,7 @@ $('maps').append(...MAPS.map((name, i) => {
 $('maps').onchange = () => { S.map = picked('map'); }; // the menu shows the level behind it
 $('goal').textContent = GOAL;
 try { $('name').value = localStorage.getItem('skysprout-name') ?? ''; document.querySelector(`[name=hero][value="${Number(localStorage.getItem('skysprout-hero'))}"]`).checked = true; document.querySelector(`[name=map][value="${Number(localStorage.getItem('skysprout-map'))}"]`).checked = true; } catch { /* private mode */ }
+try { if (localStorage.getItem('skysprout-name') === null) $('level').value = 'easy'; } catch { /* private mode */ } // a gentle first match
 S = demo();
 if (window.claude) document.body.classList.add('no-online'); // artifact pages block WebRTC
 show('menu');
@@ -325,6 +372,6 @@ view.renderer.setAnimationLoop(() => {
   view.aimLine(!alive ? null : aimPath(p) ?? (aiming() ? [[p.x, p.y], [p.x + Math.cos(inp.a) * 7, p.y + 0.95 + Math.sin(inp.a) * 7]] : null)); // a finger hides the target, so touch aiming always gets a line
   $('blind').style.opacity = alive ? Math.max(0, Math.min(mode === 'demo' ? 0.6 : 1, felt.blind / 0.25)) : 0; // solid white, fading at the end
   canvas.classList.toggle('dizzy', !!dizzy);
-  view.draw(S, mode === 'menu' ? null : p, dt); hud();
+  view.draw(S, mode === 'menu' ? null : p, dt); hud(); hint(p, dt);
 });
 window.game = { get state() { return S; }, get mode() { return mode; }, get me() { return me(); }, get inp() { return inp; }, view };

@@ -1,4 +1,5 @@
 // Plays whole bot matches without graphics: node test.mjs
+import { createLessons } from './learn.js';
 import { createDemo, partsOf } from './demo.js';
 import assert from 'node:assert/strict';
 import { DODGE_WAIT, MODS, addDummy, HEROES, LEVELS, aimPath, createGame, addPlayer, step, BOXES, KINDS, HALF_W, CEIL, MAX_PLAYERS } from './sim.js';
@@ -63,6 +64,23 @@ for (const [name, ash] of [['Voltplume', 'shock'], ['Boomgill', 'blast'], ['Long
 }
 { const S = createGame(0), hero = addPlayer(S, 'Hero'), dummy = addDummy(S), x = dummy.x; Object.assign(hero, { x: x - 6, y: 0, atk: [0], safe: 0 }); S.dropIn = 1e9; for (let t = 0; t < 60; t++) step(S); hero.inp.f = true; let fired = 0; for (let t = 0; t < 60 * 6; t++) { S.ev = []; step(S); fired += S.ev.filter(e => e.e === 'fire').length; } assert(dummy.hp < 100 && fired === 1 && Math.abs(dummy.x - x) < 0.6, 'the dummy takes hits, never fires and returns to its spot'); }
 for (const [a, air] of [[-1.2, false], [1.5, true]]) { const d = duel(id('Thornfoot'), 30, (f, h) => { h.inp.a = a; }); d.run(2); assert.equal(d.seen.find(e => e.e === 'burst').air, air, air ? 'a ceiling hit is mid-air' : 'a floor hit is on the ground'); }
+for (const [m, off, shots] of [[0, 0.9, 1], [0, -0.7, 1], [1, 0, 2]]) { // off centre too, and both shots of a twin barrel, go back to whoever fired
+  const S = createGame(0), safe = addPlayer(S, 'In'), foe = addPlayer(S, 'Out'); S.dropIn = 1e9; Object.assign(safe, { x: 6, y: 0, safe: 0, bubble: 20 }); Object.assign(foe, { x: 14, y: 0, safe: 0, atk: [id('Razorfrond')] });
+  Object.assign(foe.inp, { f: true, m, a: Math.atan2(off, -8) }); const seen = []; for (let t = 0; t < 60; t++) { step(S); seen.push(...S.ev); S.ev = []; foe.inp.f = false; }
+  assert.equal(seen.filter(e => e.e === 'bounce').length, shots); assert.equal(seen.filter(e => e.e === 'slash' && e.x > 12).length, shots, 'it hits whoever fired'); assert.equal(safe.hp, 100);
+}
+{ // a lobbed slug waits for the arm to swing up, and one tap is enough. Being caught half way keeps it in hand
+  const d = duel(id('Honeygill')); d.run(0.1); d.hero.inp.g = false; assert(d.hero.raise > 0 && d.hero.sup.length === 1 && !d.count('fire')); d.run(0.1); assert(d.count('fire') === 1 && !d.hero.sup.length);
+  const c = duel(id('Honeygill')); c.run(0.1); c.hero.inp.g = false; Object.assign(c.hero, { held: 'ice', hold: 0.5 }); c.run(1); assert(c.hero.sup.length === 1 && !c.count('fire'));
+}
+{ // first-match hints: one at a time, in order, each gone once done
+  const S = createGame(0), p = addPlayer(S, 'New'), foe = addPlayer(S, 'Foe'), L = createLessons('junk'); S.dropIn = 1e9; Object.assign(p, { x: 6, y: 0, safe: 0 }); Object.assign(foe, { x: 14, y: 0 });
+  const run = (secs, inp = {}) => { Object.assign(p.inp, { l: false, r: false, u: false, f: false, g: false, d: false }, inp); let out; for (let i = 0; i < secs * 60; i++) { step(S); out = L.watch(p, S, 1 / 60); } return out; };
+  assert.equal(run(1).tip, 'move'); assert.equal(run(0.6, { r: true }).tip, 'fly'); assert.equal(run(0.8, { u: true }).tip, 'catch'); run(1);
+  S.drops.push({ id: 99, k: 9, x: p.x + 2, y: 0, down: true, life: 9 }, { id: 98, k: 0, x: p.x + 5, y: 0, down: true, life: 9 }); assert.equal(run(1 / 60).target.id, 98, 'points at an attack slug'); S.drops = [];
+  p.atk = [0]; const aim = run(0.1); assert(aim.tip === 'fire' && aim.target === foe); assert.equal(run(0.1, { f: true }).tip, 'goal'); assert.equal(run(4.2).tip, 'dodge'); assert.equal(run(0.1, { d: true }).tip, '');
+  p.sup = [9]; assert.equal(run(2).tip, 'support'); assert.equal(run(0.1, { g: true }).tip, ''); assert.equal(createLessons([...L.done]).watch(p, S, 1).tip, '', 'they stay learned');
+}
 for (const [k, K] of KINDS.entries()) { // the menu demo of each slug shows what its lines promise
   const d = createDemo(k, 0, 0), parts = partsOf(k), seen = parts.map(() => []); let low = 100, caught = false;
   for (let i = 0; i < 60 * (parts.reduce((s, p) => s + p.secs, 0) - 0.1); i++) { d.tick(); seen[d.n].push(...d.S.ev); d.S.ev = []; if (d.n === parts.findIndex(p => p.say === K.info)) { low = Math.min(low, d.foe.hp); caught ||= d.foe.hold > 0; } }
@@ -91,7 +109,7 @@ for (let i = 0; i < 40; i++) { // the sniper's line must match its real path
 const rate = {};
 for (const level in LEVELS) { // knockouts in the same playing time
   rate[level] = 0;
-  for (let r = 0; r < 12; r++) { const G = createGame(5, level); for (let t = 0; t < 60 * 90; t++) { step(G); rate[level] += G.ev.filter(e => e.e === 'ko').length; G.ev.length = 0; } }
+  for (let r = 0; r < 40; r++) { const G = createGame(5, level); for (let t = 0; t < 60 * 90; t++) { step(G); rate[level] += G.ev.filter(e => e.e === 'ko').length; G.ev.length = 0; } }
 }
 assert(rate.easy < rate.medium && rate.medium < rate.hard, JSON.stringify(rate));
 console.log('knockouts by level', rate);

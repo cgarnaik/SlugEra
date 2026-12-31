@@ -40,6 +40,7 @@ export const MODS = [
 const modOf = p => MODS[p.inp.m] ?? MODS[0];
 export const COINS = 100, DUMMY_COINS = 10, DODGE_WAIT = 1.5;
 const BUBBLE_TIME = 20, BUBBLE_R = 1.5; // slugs bounce off it, but blasts beside it, thorns and burning still hurt
+const RAISE_TIME = 0.15; // the arm swings up before a lobbed slug leaves
 const DODGE_TIME = 0.2, DODGE_SPEED = 24;
 const dodging = p => p.dodge > DODGE_WAIT - DODGE_TIME; // nothing can hit a player mid-dodge
 // Bots: aim error (radians), turn speed, seconds between plans, chance to fire per plan, chance to dodge a slug they see coming, blaster mods.
@@ -148,7 +149,7 @@ function spawn(S, p) {
   }
   Object.assign(p, {
     vx: 0, vy: 0, hp: MAX_HP, armor: 0, fuel: 1, atk: [], sup: [], cd: 0, dead: 0, safe: 2, ground: true, jet: false,
-    dodge: 0, roll: 1, bubble: 0, burn: 0, burnBy: 0, held: '', hold: 0, grace: 0, blind: 0, drunk: 0, punch: null,
+    dodge: 0, roll: 1, bubble: 0, burn: 0, burnBy: 0, held: '', hold: 0, grace: 0, blind: 0, drunk: 0, punch: null, raise: 0, toss: -1,
   });
   if (p.bot) p.inp.m = LEVELS[S.level].mods && !p.dummy ? 1 + Math.floor(Math.random() * (MODS.length - 1)) : 0; // a new mod every life
   if (p.dummy) Object.assign(p, { x: DUMMY_X, y: 0, safe: 0.5 });
@@ -231,10 +232,15 @@ function burst(S, s, victim) {
 function act(S, p, dt) {
   const i = p.inp;
   p.cd -= dt;
-  if (p.cd > 0 || p.hold > 0 || (!i.f && !i.g)) return;
-  const attack = i.f && p.atk.length > 0, bag = attack ? p.atk : i.g ? p.sup : [];
+  if (p.hold > 0) p.raise = 0; // caught with the arm half way up: the slug stays in hand
+  const ready = p.raise > 0 && (p.raise -= dt) <= 0;
+  if (p.raise > 0 || p.cd > 0 || p.hold > 0 || (!ready && !i.f && !i.g)) return;
+  const attack = !ready && i.f && p.atk.length > 0, bag = attack ? p.atk : ready || i.g ? p.sup : [];
   if (!bag.length) return;
-  const [k] = bag.splice(pickOf(bag, attack ? i.s : i.z), 1), K = KINDS[k], a = K.lob ? Math.PI / 2 : aimOf(p), mod = K.lob ? MODS[0] : modOf(p), speed = (K.speed ?? 15) * (mod.fast ?? 1), at = muzzle(p, a);
+  const n = ready ? bag.indexOf(p.toss) : pickOf(bag, attack ? i.s : i.z);
+  if (!ready && KINDS[bag[n]].lob) { p.toss = bag[n]; p.raise = RAISE_TIME; return; }
+  if (!ready) p.toss = -1;
+  const [k] = bag.splice(n, 1), K = KINDS[k], a = K.lob ? Math.PI / 2 : aimOf(p), mod = K.lob ? MODS[0] : modOf(p), speed = (K.speed ?? 15) * (mod.fast ?? 1), at = muzzle(p, a);
   p.cd = 0.5; p.safe = 0;
   for (const side of mod.twin ? [-0.35, 0.35] : [0]) {
     let x = at.x - Math.sin(a) * side, y = at.y + Math.cos(a) * side;
@@ -244,11 +250,13 @@ function act(S, p, dt) {
   S.ev.push({ e: 'fire', k, ...at });
 }
 
-// A bubble sends a slug back, and it now belongs to the player inside, so it can hit whoever fired it.
+// A bubble sends a slug straight back at whoever fired it, and it now belongs to the player inside. If they are gone it just bounces off.
 function rebound(S, s) {
   const p = S.players.find(p => !p.dead && p.bubble > 0 && p.id !== s.owner && Math.hypot(s.x - p.x, s.y - chest(p)) < BUBBLE_R); if (!p) return;
   const d = Math.hypot(s.x - p.x, s.y - chest(p)) || 1, nx = (s.x - p.x) / d, ny = (s.y - chest(p)) / d, into = s.vx * nx + s.vy * ny; if (into >= 0) return;
-  s.vx -= 2 * into * nx; s.vy -= 2 * into * ny; s.owner = p.id; s.cut = [];
+  const from = S.players.find(o => o.id === s.owner && !o.dead), v = Math.hypot(s.vx, s.vy);
+  if (from) { const a = Math.atan2(chest(from) - s.y, from.x - s.x); s.vx = Math.cos(a) * v; s.vy = Math.sin(a) * v; } else { s.vx -= 2 * into * nx; s.vy -= 2 * into * ny; }
+  Object.assign(s, { owner: p.id, cut: [], ox: p.x, oy: chest(p), age: Math.min(s.age, 0.5) }); // enough life left for the way back
   S.ev.push({ e: 'bounce', k: 8, x: s.x, y: s.y });
 }
 
@@ -394,7 +402,7 @@ function think(S, p, dt) {
     else ai.goal = { x: 0, y: 14 };
     const mend = p.sup.findIndex(k => KINDS[k].lob === 'heal' ? p.hp < 55 : KINDS[k].lob === 'armor' ? p.armor <= 0 : KINDS[k].lob && p.bubble <= 0);
     ai.use = '';
-    if (mend >= 0 && p.ground && !(ai.stay > 0)) { ai.use = 'g'; i.z = mend; ai.stay = 1.8; } // wait underneath for it
+    if (mend >= 0 && p.ground && !(ai.stay > 0)) { ai.use = 'g'; i.z = mend; ai.stay = 2; } // wait underneath for it
     else if (armed && ai.sees && Math.random() < L.fire) {
       if (aimed >= 0 && (!p.atk.length || Math.random() < 0.4)) { ai.use = 'g'; i.z = aimed; }
       else { ai.use = 'f'; i.s = Math.floor(Math.random() * p.atk.length); }
